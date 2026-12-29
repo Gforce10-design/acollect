@@ -1,6 +1,7 @@
 """원천이 물러나라고 한 답(429, 503, Retry-After가 온 것)은 저절로 다시 묻지 않는다. 상태와 받은 헤더 글자가 결과에 그대로 남는다.
 
 연결 자리를 바꾸고 도구를 부르는 입구(mcp_server.call)부터 통째로 돈다. 세 길(논문 API, 나머지, 실패를 고쳐 적는 영상)이 같아야 한다."""
+import dataclasses
 import http.client
 import itertools
 import json
@@ -10,7 +11,7 @@ from email.utils import format_datetime
 from types import SimpleNamespace
 from unittest import mock
 
-from acollect import mcp_server, robots, transport
+from acollect import cli, mcp_server, robots, transport
 from acollect.providers import _gate, _http
 
 SOON, LATER = (format_datetime(datetime.now(timezone.utc) + timedelta(seconds=s), usegmt=True) for s in (5, 3600))
@@ -25,7 +26,7 @@ NAMES = (("Retry-After",), ("retry-after", "RETRY-AFTER"))
 
 
 class NoAutomaticRetry(unittest.TestCase):
-    def ask(self, way, answers):
+    def ask(self, way, answers, call=None):
         """answers는 요청마다의 (상태, 헤더의 이름, 헤더의 값, 본문)이나 예외. 모자라면 마지막 것을 되풀이한다. (요청 수, 쉰 횟수, 결과)"""
         asked, slept = [], []
 
@@ -71,7 +72,7 @@ class NoAutomaticRetry(unittest.TestCase):
                 mock.patch.object(transport, "ssl_context", return_value=None), mock.patch.object(robots, "check_allowed"), mock.patch.object(_gate, "_pace"), mock.patch.object(_http, "_pace"), \
                 mock.patch.object(_gate.time, "sleep", slept.append), mock.patch.object(_http, "get_bytes", lambda *a, **kw: real(*a, **kw | {"sleep": slept.append})):
             provider, options = (WAYS | SIDE)[way]
-            out = mcp_server.call("data_run", {"provider": provider, "options": options}, use_store=False)
+            out = call(provider, options) if call else mcp_server.call("data_run", {"provider": provider, "options": options}, use_store=False)
         return len(asked), len(slept), out
 
     def test_every_mix(self):
@@ -106,6 +107,90 @@ class NoAutomaticRetry(unittest.TestCase):
             for status in (400, 401, 402, 403, 404, 407, 410):
                 asked, _, out = self.ask(way, [(status, NAMES[0], ["1"], b"")])
                 self.assertEqual((asked, out["http_status"], out["retry_after"]), (1, status, ["1"]))
+
+    def test_a_cut_success_answer_keeps_the_header_and_is_not_asked_again(self):
+        """성공 상태의 본문이 끊겨도 이미 받은 Retry-After는 남고 다시 묻지 않는다."""
+        for way, (how, body), names in itertools.product(WAYS, list(BODIES.items())[1:], NAMES):
+            with self.subTest(way=way, body=how, names=names):
+                asked, slept, out = self.ask(way, [(200, names, [SOON, "120"], body)])
+                self.assertEqual((asked, slept, out["ok"], out.get("retry_after")), (1, 0, False, [SOON, "120"]))
+                self.assertNotIn("http_status", out)
+
+    def test_a_success_body_shorter_than_its_length_is_a_failure(self):
+        """Content-Length보다 짧게 온 본문은 JSON으로 읽혀도 성공이 아니다."""
+        for way in WAYS:
+            with self.subTest(way=way, header="없음"):
+                asked, slept, out = self.ask(way, [(200, ("Content-Length",), ["999"], RECORD)])
+                self.assertEqual((asked, slept, out["ok"]), (3, 2, False))
+            with self.subTest(way=way, header="Retry-After"):
+                asked, slept, out = self.ask(way, [(200, ("Content-Length", "Retry-After"), ["999", "7"], RECORD)])
+                self.assertEqual((asked, slept, out["ok"], out.get("retry_after")), (1, 0, False, ["7"]))
+
+    def test_a_length_given_twice_is_checked_on_both_ways(self):
+        """같은 길이가 두 번 오면 그 수로 견주고, 서로 다르거나 수가 아닌 것이 섞이면 본문과 상관없이 실패다."""
+        size, huge = str(len(RECORD)), "1" * 6000
+        short = [("Content-Length",), [f"999, 999"]], [("Content-Length", "content-length"), ["999", "999"]], [("Content-Length",), ["999,0999"]], \
+            [("Content-Length",), [huge]], [("Content-Length",), [f"{huge}, {huge}"]]
+        conflict = [("Content-Length",), [f"{size}, 999"]], [("Content-Length",), [f"{size}, x"]], [("Content-Length",), [f"{size},"]], \
+            [("Content-Length", "content-length"), [size, "999"]], [("Content-Length", "content-length"), [size, "?"]], [("Content-Length",), [f"{huge}, {size}"]]
+        whole = [("Content-Length",), [f"{size}, {size}"]], [("Content-Length", "CONTENT-LENGTH"), [size, "0" + size]]
+        for way in WAYS:
+            plain, _, bare = self.ask(way, [(200, (), [], RECORD)])      # 헤더 없는 답의 결과와 같아야 한다
+            for names, values in (*short, *conflict):
+                with self.subTest(way=way, values=[v[:20] for v in values], retry=False):
+                    asked, slept, out = self.ask(way, [(200, names, values, RECORD)])
+                    self.assertEqual((asked, slept, out["ok"]), (3, 2, False))
+                with self.subTest(way=way, values=[v[:20] for v in values], retry=True):
+                    each = [names[i % len(names)] for i in range(len(values))]
+                    asked, slept, out = self.ask(way, [(200, (*each, "Retry-After"), [*values, "7"], RECORD)])
+                    self.assertEqual((asked, slept, out["ok"], out.get("retry_after")), (1, 0, False, ["7"]))
+            for names, values in whole:
+                with self.subTest(way=way, values=values):
+                    asked, slept, out = self.ask(way, [(200, names, values, RECORD)])
+                    self.assertEqual((asked, slept, out.get("ok", True)), (plain, 0, bare.get("ok", True)))
+
+    def test_the_command_line_says_the_same(self):
+        """CLI의 data run도 실패로 내고 요청 횟수와 헤더 순서가 같다."""
+        def run(provider, options):
+            rc, out = cli.run(["data", "run", provider, "--options", json.dumps(options)])
+            return dict(out, rc=rc)
+        for way, (how, body) in itertools.product(WAYS, list(BODIES.items())[1:]):
+            with self.subTest(way=way, body=how):
+                asked, slept, out = self.ask(way, [(200, NAMES[1], [SOON, "120"], body)], call=run)
+                self.assertEqual((asked, slept, out["ok"], out["rc"], out.get("retry_after")), (1, 0, False, 5, [SOON, "120"]))      # 5: 받지 못함
+                self.assertNotIn("http_status", out)
+
+    def test_a_cut_side_request_keeps_the_first_results_and_tells_the_header(self):
+        first = b'{"hitCount": 0, "resultList": {"result": []}}'
+        for how, body in list(BODIES.items())[1:]:
+            with self.subTest(body=how):
+                asked, slept, out = self.ask("검색", [(200, (), [], first), (200, NAMES[1], [SOON, "120"], body), (200, (), [], b"{}")])
+                said = out["data"]["not_received"]
+                self.assertEqual((asked, slept, out.get("ok", True), said["retry_after"]), (2, 0, True, [SOON, "120"]))
+                self.assertNotIn("http_status", said)
+
+    def test_a_body_over_the_size_limit_is_not_taken_for_a_cut_one(self):
+        """크기 한도에 걸린 답은 길이가 달라도 통신 실패로 보지 않고 다시 묻지 않는다."""
+        answer = transport.TransportResponse(url="u", final_url="u", status=200, body=b"x" * 5, content_type="", headers={"Content-Length": "100"}, truncated=True)
+        source = {"hosts": ("api.example.org",), "min_interval": 0, "robots_checked": ()}
+        for call in (lambda: _http.get_bytes("https://api.example.org/x", max_bytes=5), lambda: _gate.fetch(source, "https://api.example.org/x")):
+            asked = []
+            with mock.patch.object(transport, "request", lambda *a, **kw: asked.append(1) or answer), mock.patch.object(_gate, "_pace"), mock.patch.object(_http, "_pace"):
+                with self.assertRaises(_http.ProviderHTTPError) as caught:
+                    call()
+            self.assertEqual((len(asked), caught.exception.kind), (1, "bad_response"))
+
+    def test_a_whole_body_is_accepted_whatever_the_length_header_says_about_itself(self):
+        for way in ("나머지",):
+            for names, values in (((), []), (("Content-Length",), [str(len(RECORD))]), (("Content-Length",), ["?"]), (("Retry-After",), ["7"])):
+                with self.subTest(header=values):
+                    plain, _, _ = self.ask(way, [(200, (), [], RECORD)])      # 이 공급자가 원래 묻는 횟수
+                    asked, slept, out = self.ask(way, [(200, names, values, RECORD)])
+                    self.assertEqual((asked, slept, out.get("ok", True)), (plain, 0, True))
+        answer = transport.TransportResponse(url="u", final_url="u", status=200, body=b"{}", content_type="", headers={"Content-Length": "2"})
+        for headers in ({"Content-Length": "2"}, {}, {"Content-Length": "?"}):
+            with mock.patch.object(transport, "request", return_value=dataclasses.replace(answer, headers=headers)), mock.patch.object(_http, "_pace"):
+                self.assertEqual(_http.get_bytes("https://api.example.org/x"), b"{}")
 
     def test_a_side_request_that_fails_is_told(self):
         """둘째 요청만 실패하면 받은 것을 내고, 실패한 쪽의 상태와 헤더 글자를 not_received에 남긴다. 다시 묻지 않는다."""

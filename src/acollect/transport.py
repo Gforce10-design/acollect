@@ -211,8 +211,9 @@ def _request_http(
             return status, hdrs, raw_pairs, loc, b"", False
         try:
             raw = resp.read(max_bytes + 1)
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException) as e:
             if status < 400 or over.is_set() or deadline is not None and time.monotonic() >= deadline:
+                e.retry_after = retry_after(raw_pairs)  # 본문이 끊겨도 이미 받은 대기 지시는 남긴다
                 raise
             return status, hdrs, raw_pairs, loc, b"", True  # 오류 응답은 본문이 끊겨도 이미 받은 상태와 헤더로 답한다
         if over.is_set():

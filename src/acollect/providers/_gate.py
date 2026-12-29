@@ -5,7 +5,7 @@
 - robots.txt: policy의 robots_checked에 적힌 호스트와 사람이 고른 서버는 확인한다. 설명서가 있는 공식 API는 robots.py의 규칙대로
   확인하지 않는다.
 - 거절(401·402·403·407·429)은 그 자리에서 끝난다. 다시 묻는 것은 서버 오류와 통신 실패뿐이다(3번, 60초).
-  그 가운데 503과 Retry-After가 온 응답은 다시 묻지 않고, 상태와 헤더 글자를 실패에 남긴다.
+  그 가운데 503과 Retry-After가 온 응답(본문이 끊긴 성공 응답 포함)은 다시 묻지 않고, 상태와 헤더 글자를 실패에 남긴다.
 - 이름표는 지금 판의 일반 이름표 하나다. 연락처를 넣지 않는다.
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from html.parser import HTMLParser
 
 from .. import config, feeds, netguard, policy, robots, transport
 from ..adapters import RefusedStop
-from ._http import ProviderHTTPError, _pace, classify
+from ._http import ProviderHTTPError, _pace, classify, cut_short
 
 ATTEMPTS = 3
 DEADLINE = 60.0
@@ -69,7 +69,7 @@ def fetch(source: dict, url: str, params: dict | None = None, *, server: str | N
             e.hint = e.hint or robots.local_hint_for(url)
             raise
         except NETWORK_ERRORS as e:
-            failed = ProviderHTTPError("network", type(e).__name__, None, attempt)
+            failed = ProviderHTTPError("network", type(e).__name__, None, attempt, getattr(e, "retry_after", ()))
         delay = min(2 ** (attempt - 1), 8) + random.uniform(0, 0.5)
         if not failed.may_ask_again or attempt == ATTEMPTS or time.monotonic() - start + delay > DEADLINE:
             raise failed
@@ -86,9 +86,8 @@ def _problem(r, max_bytes: int, attempt: int) -> ProviderHTTPError | None:
         return ProviderHTTPError("bad_response", f"자료 대신 HTTP {r.status}", r.status, attempt)
     if r.truncated:
         return ProviderHTTPError("bad_response", f"응답이 {max_bytes}바이트를 넘음", r.status, attempt)
-    length = next((v for k, v in r.headers.items() if k.lower() == "content-length"), "")
-    if length.isdigit() and int(length) != len(r.body):
-        return ProviderHTTPError("network", f"응답이 도중에 끊김({len(r.body)}/{length}바이트)", r.status, attempt)
+    if short := cut_short(r):
+        return ProviderHTTPError("network", short, r.status, attempt, r.retry_after)
     return None
 
 

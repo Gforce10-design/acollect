@@ -57,6 +57,25 @@ def _pace(host: str, min_interval: float, sleep=time.sleep, now=time.monotonic):
         _last[host] = now()
 
 
+def cut_short(r) -> str | None:
+    """Content-Length보다 짧게(또는 다르게) 온 본문이면 그 사정을 적은 글. 일찍 끊겨도 읽기가 예외를 내지 않을 수 있다.
+    길이가 여러 번 온 답(쉼표로 합쳐졌거나 이름의 대소문자만 다른 줄)은 모두 같은 수여야 한다. 긴 수도 있으므로 글자로 견준다."""
+    values = [v for k, v in r.headers.items() if k.lower() == "content-length"]
+    if not values:
+        return None
+    parts = [p.strip() for p in ",".join(values).split(",")] if len(values) > 1 or "," in values[0] else values
+    digits = [p.isascii() and p.isdigit() for p in parts]
+    if len(parts) == 1:
+        if not digits[0]:
+            return None
+    elif not all(digits) or len({p.lstrip("0") for p in parts}) != 1:
+        return "Content-Length가 서로 맞지 않음"
+    length = parts[0].lstrip("0") or "0"
+    if length != str(len(r.body)):
+        return f"응답이 도중에 끊김({len(r.body)}/{length[:20]}바이트)"
+    return None
+
+
 class _SimpleReq:
     """단위 시험용 가짜 opener 호환 요청 객체(urllib.request 의존 없음)."""
     def __init__(self, full_url: str, headers: dict[str, str]):
@@ -106,6 +125,8 @@ def get_bytes(url: str, params: dict | None = None, *, min_interval: float = 0.2
                 last_err = ProviderHTTPError(kind, f"HTTP {resp.status}", resp.status, attempt, resp.retry_after)
             elif resp.truncated:
                 raise ProviderHTTPError("bad_response", f"응답이 {max_bytes}바이트를 넘음", resp.status, attempt)
+            elif short := cut_short(resp):
+                last_err = ProviderHTTPError("network", short, resp.status, attempt, resp.retry_after)
             else:
                 return resp.body
         except urllib.error.HTTPError as e:
@@ -114,7 +135,7 @@ def get_bytes(url: str, params: dict | None = None, *, min_interval: float = 0.2
         except ProviderHTTPError:
             raise
         except (OSError, transport.http.client.HTTPException) as e:  # 받던 응답이 도중에 끊긴 것도 통신 실패다
-            last_err = ProviderHTTPError("network", type(e).__name__, None, attempt)
+            last_err = ProviderHTTPError("network", type(e).__name__, None, attempt, getattr(e, "retry_after", ()))
         if not last_err.may_ask_again or attempt == attempts:
             raise last_err
         delay = min(2 ** (attempt - 1), 8) + random.uniform(0, 0.5)
